@@ -82,6 +82,11 @@ MINIMAX_OAUTH_GLOBAL_INFERENCE = "https://api.minimax.io/anthropic"
 MINIMAX_OAUTH_CN_INFERENCE = "https://api.minimaxi.com/anthropic"
 MINIMAX_OAUTH_REFRESH_SKEW_SECONDS = 60
 DEFAULT_QWEN_BASE_URL = "https://portal.qwen.ai/v1"
+# qwen-code >= 0.28 writes subscription credentials (obtained through /auth) that the consumer portal
+# rejects: https://portal.qwen.ai/v1 answers 401 for them, while this OpenAI-compatible endpoint serves
+# the same models (qwen4-max, qwen3.8-max, qwen3.8-flash). Kept apart from DEFAULT_QWEN_BASE_URL so
+# legacy OAuth credentials keep their historical route.
+QWEN_SUBSCRIPTION_INFERENCE_URL = "https://api.qwen.ai/compatible-mode/v1"
 DEFAULT_OLLAMA_CLOUD_BASE_URL = "https://ollama.com/v1"
 DEFAULT_ACTUAL_BASE_URL = "https://api.actual.inc/v1"
 DEFAULT_ACTUAL_LOCAL_BASE_URL = "http://127.0.0.1:8080/v1"

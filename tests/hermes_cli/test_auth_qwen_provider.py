@@ -57,10 +57,19 @@ def _write_qwen_creds(tmp_path, tokens=None):
 
 @pytest.fixture()
 def qwen_env(tmp_path, monkeypatch):
-    """Redirect _qwen_cli_auth_path to tmp_path/.qwen/oauth_creds.json."""
+    """Redirect both credential files into tmp_path.
+
+    The subscription file has to be redirected too: it takes precedence over ``oauth_creds.json`` when
+    present, so leaving it pointing at the real home would make these legacy-OAuth tests read the
+    developer's own plan instead of their fixture.
+    """
     creds_path = tmp_path / ".qwen" / "oauth_creds.json"
     monkeypatch.setattr(
         "hermes_cli.auth._qwen_cli_auth_path", lambda: creds_path
+    )
+    monkeypatch.setattr(
+        "hermes_cli.auth_qwen._qwen_subscription_auth_path",
+        lambda: tmp_path / ".qwen" / "subscription_credentials.json",
     )
     return tmp_path
 

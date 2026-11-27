@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Dict
 from hermes_cli.auth_constants import (
     AuthError, DEFAULT_QWEN_BASE_URL, QWEN_ACCESS_TOKEN_REFRESH_SKEW_SECONDS, QWEN_OAUTH_CLIENT_ID,
-    QWEN_OAUTH_TOKEN_URL, _FORM_JSON_HEADERS, _qwen_err, httpx,
+    QWEN_OAUTH_TOKEN_URL, QWEN_SUBSCRIPTION_INFERENCE_URL, _FORM_JSON_HEADERS, _qwen_err, httpx,
 )
 
 logger = logging.getLogger("hermes_cli.auth")
@@ -24,6 +24,54 @@ _RERUN = "Re-run 'qwen auth qwen-oauth'."
 
 def _qwen_cli_auth_path() -> Path:
     return Path.home() / ".qwen" / "oauth_creds.json"
+
+
+def _qwen_subscription_auth_path() -> Path:
+    """Credential file written by qwen-code >= 0.28 after the interactive ``/auth`` flow.
+
+    Separate from ``oauth_creds.json``: that file belonged to the Qwen OAuth free tier Qwen retired on
+    2026-04-15, and the subscription credentials live in their own document with a different shape
+    (``tokens.accessToken`` style fields under ``tokens``, a ``clientId``, and the models the account
+    may use).
+    """
+    return Path.home() / ".qwen" / "subscription_credentials.json"
+
+
+def _read_qwen_subscription_tokens() -> dict[str, Any] | None:
+    """Subscription credentials in the legacy token shape, or ``None`` when the file is absent/empty.
+
+    Normalising here keeps one code path in :func:`resolve_qwen_runtime_credentials`, so the storage
+    format of either file stays an implementation detail of its own reader.
+    """
+    path = _qwen_subscription_auth_path()
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        raise _qwen_err(
+            f"Failed to read Qwen subscription credentials from {path}: {exc}",
+            "qwen_subscription_read_failed",
+        ) from exc
+    if not isinstance(data, dict):
+        raise _qwen_err(f"Invalid Qwen subscription credentials in {path}.", "qwen_subscription_invalid")
+    tokens = data.get("tokens")
+    if not isinstance(tokens, dict):
+        return None
+    access_token = str(tokens.get("access_token", "") or "").strip()
+    if not access_token:
+        return None
+    return {
+        "access_token": access_token,
+        "refresh_token": str(tokens.get("refresh_token", "") or "").strip(),
+        "token_type": str(tokens.get("token_type", "Bearer") or "Bearer").strip() or "Bearer",
+        # The file stores an absolute deadline in milliseconds, like ``expiry_date`` in oauth_creds.json.
+        "expiry_date": tokens.get("expiresAt"),
+        "base_url": QWEN_SUBSCRIPTION_INFERENCE_URL,
+        "source": "qwen-subscription",
+        "models": [str(m) for m in (data.get("models") or []) if str(m).strip()],
+        "auth_file": str(path),
+    }
 
 
 def _read_qwen_cli_tokens() -> dict[str, Any]:
@@ -111,8 +159,9 @@ def _mark_qwen_oauth_active(creds: dict[str, Any]) -> None:
         _save_auth_store(auth_store)
 
 
-def _qwen_base_url() -> str:
-    return os.getenv("HERMES_QWEN_BASE_URL", "").strip().rstrip("/") or DEFAULT_QWEN_BASE_URL
+def _qwen_base_url(default: str = DEFAULT_QWEN_BASE_URL) -> str:
+    """Inference base URL: the explicit override wins, else whatever the credential source implies."""
+    return os.getenv("HERMES_QWEN_BASE_URL", "").strip().rstrip("/") or default
 
 
 def resolve_qwen_runtime_credentials(
@@ -120,6 +169,34 @@ def resolve_qwen_runtime_credentials(
     refresh_skew_seconds: int = QWEN_ACCESS_TOKEN_REFRESH_SKEW_SECONDS,
 ) -> dict[str, Any]:
     from hermes_cli.auth import _qwen_cli_auth_path, _refresh_qwen_cli_tokens
+
+    # Subscription credentials win when present: they belong to the plan the user actually bought, and
+    # the legacy endpoint rejects them (measured: HTTP 401 invalid_api_key for every model).
+    subscription = _read_qwen_subscription_tokens()
+    if subscription is not None:
+        expired = _qwen_access_token_is_expiring(subscription.get("expiry_date"), refresh_skew_seconds)
+        if expired and (refresh_if_expiring or force_refresh):
+            # No HTTP refresh on purpose. Qwen's token endpoint refuses programmatic refresh — the WAF
+            # answers 405 with an HTML block page for every method and path tried, and the JSON paths
+            # behind it answer 500/502 — while qwen-code renews this file itself on launch (measured:
+            # 6.9s including the model round-trip). Attempting the legacy refresh here would overwrite
+            # a subscription file with a portal token that the portal then rejects.
+            raise _qwen_err(
+                f"Qwen subscription token in {_qwen_subscription_auth_path()} has expired. "
+                "Run `qwen` once (or `/auth` inside Qwen Code): it renews the file, and Hermes picks "
+                "the new token up on the next request.",
+                "qwen_subscription_expired",
+            )
+        return {
+            "provider": "qwen-oauth",
+            "base_url": _qwen_base_url(default=subscription["base_url"]),
+            "api_key": subscription["access_token"],
+            "source": subscription["source"],
+            "expires_at_ms": subscription.get("expiry_date"),
+            "auth_file": subscription["auth_file"],
+            "models": subscription.get("models") or [],
+        }
+
     tokens = _read_qwen_cli_tokens()
     should_refresh = bool(force_refresh)
     if not should_refresh and refresh_if_expiring:
@@ -145,8 +222,16 @@ def get_qwen_auth_status() -> dict[str, Any]:
         # Refresh-validate: otherwise stale CLI tokens read as "logged in" and break `hermes model`.
         creds = resolve_qwen_runtime_credentials(refresh_if_expiring=True)
         return {
-            "logged_in": True, "auth_file": str(auth_path), "source": creds.get("source"),
+            # Report the file the token actually came from, not the legacy one: the two carry different
+            # plans, and telling the user to inspect the wrong file hides the real state.
+            "logged_in": True, "auth_file": creds.get("auth_file") or str(auth_path),
+            "source": creds.get("source"),
             "api_key": creds.get("api_key"), "expires_at_ms": creds.get("expires_at_ms"),
         }
     except AuthError as exc:
-        return {"logged_in": False, "auth_file": str(auth_path), "error": str(exc)}
+        subscription = _qwen_subscription_auth_path()
+        return {
+            "logged_in": False,
+            "auth_file": str(subscription if subscription.exists() else auth_path),
+            "error": str(exc),
+        }

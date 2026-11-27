@@ -444,6 +444,27 @@ def _isolate_hermes_home(_hermetic_environment):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_qwen_credential_files(tmp_path_factory, monkeypatch):
+    """Keep a developer's own Qwen login out of the test run.
+
+    Both credential files live under ``~/.qwen``, outside the isolated Hermes home, and the
+    subscription one now decides routing: with real credentials present, availability checks answer
+    "qwen is logged in" and a test that expects the no-credentials path silently takes the other
+    branch. Redirecting both readers to an empty temp directory makes the suite behave the same on a
+    laptop with a Qwen plan as on CI.
+    """
+    import importlib
+
+    qwen_dir = tmp_path_factory.mktemp("qwen-home")
+    for module_name, attr, name in (
+        ("hermes_cli.auth", "_qwen_cli_auth_path", "oauth_creds.json"),
+        ("hermes_cli.auth_qwen", "_qwen_subscription_auth_path", "subscription_credentials.json"),
+    ):
+        module = importlib.import_module(module_name)
+        monkeypatch.setattr(module, attr, lambda name=name: qwen_dir / name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _reset_foreground_exit_fence():
     """A test that drives a hard-exit path raises the one-way foreground-spawn fence; lower it after."""
     yield
